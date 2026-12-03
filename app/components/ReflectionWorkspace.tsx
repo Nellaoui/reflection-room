@@ -18,6 +18,7 @@ import { nextReflectionDay, nextSchoolDay, reflectionDayClosure, schoolDayClosur
 import { reflectionReasonOptions } from "@/app/lib/reflection-reasons";
 import { casablancaClock } from "@/app/lib/weekly-report";
 import behaviourStyles from "./reflection-behaviour-steps.module.css";
+import removalStyles from "./reflection-removal.module.css";
 
 type Student = { id: string; name: string; grade: string; className: string; active?: boolean; toddleId?: string | null };
 type Slot = "morning" | "lunch";
@@ -108,6 +109,7 @@ export default function ReflectionWorkspace({ portal = "default" }: { portal?: "
   const [requestedView, setView] = useState<View>("sessions"); const [date, setDate] = useState(todayISO); const [historySlot, setHistorySlot] = useState<"all" | Slot>("all");
   const [query, setQuery] = useState(""); const [grade, setGrade] = useState(""); const [classFilter, setClassFilter] = useState(""); const [statusFilter, setStatusFilter] = useState(""); const [historyDate, setHistoryDate] = useState("");
   const [modal, setModal] = useState<ModalType>(null); const [mobileNav, setMobileNav] = useState(false); const [toast, setToast] = useState(""); const [saving, setSaving] = useState(false); const [formError, setFormError] = useState(""); const [updating, setUpdating] = useState<string[]>([]); const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState("");
   const [selectedStudents, setSelectedStudents] = useState<string[]>([]); const [studentQuery, setStudentQuery] = useState(""); const [studentGrade, setStudentGrade] = useState(""); const [studentClass, setStudentClass] = useState(""); const [reflectionDate, setReflectionDate] = useState(defaultReflectionDate);
   const [reasonCategory, setReasonCategory] = useState("");
   const [reasonDetails, setReasonDetails] = useState("");
@@ -145,6 +147,9 @@ export default function ReflectionWorkspace({ portal = "default" }: { portal?: "
   const directoryStudents = useMemo(() => isAdmin && showArchived ? data.students : activeStudents, [data.students, activeStudents, isAdmin, showArchived]);
   const studentMap = useMemo(() => new Map(data.students.map(s => [s.id, s])), [data.students]);
   const assignmentsById = useMemo(() => new Map(data.assignments.map(assignment => [assignment.id, assignment])), [data.assignments]);
+  const assignmentToRemove = deleteId ? assignmentsById.get(deleteId) : undefined;
+  const studentToRemove = assignmentToRemove ? studentMap.get(assignmentToRemove.studentId) : undefined;
+  const removalHasFollowUps = !!assignmentToRemove && followUpIds(assignmentToRemove).length > 0;
   const studentDisplayNames = useMemo(() => {
     const groups = new Map<string, Student[]>();
     for (const student of data.students) {
@@ -230,6 +235,8 @@ export default function ReflectionWorkspace({ portal = "default" }: { portal?: "
       followUps?: { id: string; date: string }[];
       followUpUnavailable?: "archived" | "calendar" | null;
       followUpCancelled?: boolean;
+      cancelledIds?: string[];
+      cancelled?: number;
     };
     if (!response.ok) {
       const error = new WorkspaceLoadError(result.error || "Something went wrong. Please try again.", response.status);
@@ -326,7 +333,26 @@ export default function ReflectionWorkspace({ portal = "default" }: { portal?: "
       setUpdating(ids => ids.filter(value => value !== id));
     }
   }
-  async function removeAssignment() { if (!deleteId) return; setSaving(true); try { await api(`/api/assignments/${deleteId}`, "DELETE"); setData(old => ({ ...old, assignments: old.assignments.filter(a => a.id !== deleteId) })); setDeleteId(null); setToast("Reflection removed from the register."); } catch (error) { setToast(error instanceof Error ? error.message : "Could not remove reflection."); } finally { setSaving(false); } }
+  function openRemoval(id: string) { setDeleteError(""); setDeleteId(id); }
+  function closeRemoval() { if (!saving) { setDeleteId(null); setDeleteError(""); } }
+  async function removeAssignment() {
+    if (!deleteId || saving || updating.includes(deleteId)) return;
+    setSaving(true);
+    setDeleteError("");
+    try {
+      const result = await api(`/api/assignments/${encodeURIComponent(deleteId)}`, "DELETE");
+      const cancelledIds = new Set(result.cancelledIds ?? [deleteId]);
+      setData(old => ({ ...old, assignments: old.assignments.filter(assignment => !cancelledIds.has(assignment.id)) }));
+      setDeleteId(null);
+      await refresh();
+      const cancelled = result.cancelled ?? cancelledIds.size;
+      setToast(cancelled > 1 ? `${cancelled} reflections removed from the register.` : "Reflection removed from the register.");
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : "Could not remove reflection. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
   function exportRegister() { downloadCsv(`reflection-room-${view === "history" ? "history" : date}.csv`, [["Date", "Student", "Grade", "Class", "Session", "Attendance", "Reason", "Assigned by", "Attendance recorded by", "Attendance recorded at"], ...filteredAssignments.map(a => { const s = studentMap.get(a.studentId); return [a.date, s?.name || "Student unavailable", s?.grade, s?.className, slotLabels[a.slot], a.status, a.reason, a.assignedBy, a.attendanceRecordedBy, a.attendanceRecordedAt]; })]); setToast("Register exported."); }
   function previewImport() { try { setImportPreview(parseCsv(csvText)); setFormError(""); } catch (error) { setImportPreview([]); setFormError(error instanceof Error ? error.message : "Could not read CSV."); } }
   const title = view === "sessions" ? "Reflection Room" : view === "directory" ? "Student directory" : view === "users" ? "User management" : view === "activity" ? "Activity log" : view === "weekly-report" ? "Weekly report" : view === "insights" ? "Student insights" : view === "teacher-insights" ? "Teacher insights" : "Reflection history";
@@ -410,7 +436,7 @@ export default function ReflectionWorkspace({ portal = "default" }: { portal?: "
               </button>
             ))}
           </div>
-        )}<div className="register-filters"><div className="search-field"><Search size={17}/><input aria-label="Search session register" placeholder="Search students…" value={query} onChange={e => setQuery(e.target.value)}/>{query && <button onClick={() => setQuery("")} aria-label="Clear search"><X size={14}/></button>}</div><select aria-label="Filter register by grade" value={grade} onChange={e => { setGrade(e.target.value); setClassFilter(""); }}><option value="">All grades</option>{grades.map(g => <option key={g}>{g}</option>)}</select><select aria-label="Filter register by class" value={classFilter} onChange={e => setClassFilter(e.target.value)}><option value="">All classes</option>{classes.map(c => <option key={c}>{c}</option>)}</select><select aria-label="Filter attendance" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}><option value="">All attendance</option><option value="pending">Pending</option><option value="present">Present</option><option value="absent">Absent</option></select>{view === "history" && <div className="history-date-input"><input type="date" aria-label="Filter history by date" value={historyDate} onChange={e => setHistoryDate(e.target.value)}/>{historyDate && <button className="icon-button" onClick={() => setHistoryDate("")} aria-label="Clear date filter"><X size={14}/></button>}</div>}</div>{loading ? <div className="loading-state"><LoaderCircle className="spin" size={25}/><p>Preparing your register…</p></div> : !filteredAssignments.length ? <EmptyState icon={<ClipboardCheck size={30} strokeWidth={1.35}/>} title={query || grade || classFilter || statusFilter || historyDate ? "No reflections match your filters" : view === "history" ? "A fresh start for your records" : "A clear register. A fresh start."} text={query || grade || classFilter || statusFilter || historyDate ? "Try another search or update the filters to find a reflection." : view === "history" ? "Assigned reflections will appear here, along with their attendance records." : `No lunch reflections are scheduled for ${date === todayISO() ? "today" : "this day"}.`} action={query || grade || classFilter || statusFilter || historyDate ? <button className="button secondary" onClick={() => { setQuery(""); setGrade(""); setClassFilter(""); setStatusFilter(""); setHistoryDate(""); }}>Clear filters</button> : <button className="button secondary" onClick={() => openModal("reflection")}><Plus size={16}/> Add a reflection</button>} foot={data.students.length ? "Every small reflection is an opportunity to grow." : "Start by adding your student directory."}/> : <><div className="table-scroll"><table className="register-table"><thead><tr><th>Student</th><th>Grade / Class</th>{view === "history" && <th>Date</th>}<th>Session</th><th>Assigned by</th><th>Attendance</th><th className="reason-column">Reason</th><th className="no-print"><span className="sr-only">Actions</span></th></tr></thead><tbody>{filteredAssignments.map((assignment, index) => {
+        )}<div className="register-filters"><div className="search-field"><Search size={17}/><input aria-label="Search session register" placeholder="Search students…" value={query} onChange={e => setQuery(e.target.value)}/>{query && <button onClick={() => setQuery("")} aria-label="Clear search"><X size={14}/></button>}</div><select aria-label="Filter register by grade" value={grade} onChange={e => { setGrade(e.target.value); setClassFilter(""); }}><option value="">All grades</option>{grades.map(g => <option key={g}>{g}</option>)}</select><select aria-label="Filter register by class" value={classFilter} onChange={e => setClassFilter(e.target.value)}><option value="">All classes</option>{classes.map(c => <option key={c}>{c}</option>)}</select><select aria-label="Filter attendance" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}><option value="">All attendance</option><option value="pending">Pending</option><option value="present">Present</option><option value="absent">Absent</option></select>{view === "history" && <div className="history-date-input"><input type="date" aria-label="Filter history by date" value={historyDate} onChange={e => setHistoryDate(e.target.value)}/>{historyDate && <button className="icon-button" onClick={() => setHistoryDate("")} aria-label="Clear date filter"><X size={14}/></button>}</div>}</div>{loading ? <div className="loading-state"><LoaderCircle className="spin" size={25}/><p>Preparing your register…</p></div> : !filteredAssignments.length ? <EmptyState icon={<ClipboardCheck size={30} strokeWidth={1.35}/>} title={query || grade || classFilter || statusFilter || historyDate ? "No reflections match your filters" : view === "history" ? "A fresh start for your records" : "A clear register. A fresh start."} text={query || grade || classFilter || statusFilter || historyDate ? "Try another search or update the filters to find a reflection." : view === "history" ? "Assigned reflections will appear here, along with their attendance records." : `No lunch reflections are scheduled for ${date === todayISO() ? "today" : "this day"}.`} action={query || grade || classFilter || statusFilter || historyDate ? <button className="button secondary" onClick={() => { setQuery(""); setGrade(""); setClassFilter(""); setStatusFilter(""); setHistoryDate(""); }}>Clear filters</button> : <button className="button secondary" onClick={() => openModal("reflection")}><Plus size={16}/> Add a reflection</button>} foot={data.students.length ? "Every small reflection is an opportunity to grow." : "Start by adding your student directory."}/> : <><div className="table-scroll"><table className="register-table"><thead><tr><th>Student</th><th>Grade / Class</th>{view === "history" && <th>Date</th>}<th>Session</th><th>Assigned by</th><th>Attendance</th><th className="reason-column">Reason</th></tr></thead><tbody>{filteredAssignments.map((assignment, index) => {
           const student = studentMap.get(assignment.studentId);
           const linkedIds = followUpIds(assignment);
           const followUpDates = linkedIds.flatMap(id => {
@@ -425,7 +451,10 @@ export default function ReflectionWorkspace({ portal = "default" }: { portal?: "
             <td>
               <div className="table-student">
                 <div className={`student-avatar avatar-${index % 4}`}>{initials(student?.name || "?")}</div>
-                <button className="student-name-link" disabled={!student} onClick={() => student && setProfileStudentId(student.id)}>{studentLabel(student)}</button>
+                <div className={removalStyles.studentActions}>
+                  <button className="student-name-link" disabled={!student} onClick={() => student && setProfileStudentId(student.id)}>{studentLabel(student)}</button>
+                  <button className={`${removalStyles.removeButton} no-print`} disabled={saving || savingAttendance} aria-label={`Remove reflection for ${student?.name || "student"}`} onClick={() => openRemoval(assignment.id)}><Trash2 size={14}/>Remove</button>
+                </div>
               </div>
             </td>
             <td><span className="grade-text">{student?.grade || "—"}</span><span className="table-class">{student?.className}</span></td>
@@ -455,9 +484,6 @@ export default function ReflectionWorkspace({ portal = "default" }: { portal?: "
               {assignment.attendanceRecordedBy && <span className="attendance-provenance">Recorded by {assignment.attendanceRecordedBy}{assignment.attendanceRecordedAt && <> · {new Date(assignment.attendanceRecordedAt).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</>}</span>}
             </td>
             <td className="reason-column reason-cell" title={assignment.reason}>{assignment.reason || "—"}</td>
-            <td className="no-print">
-              <button className="row-remove" disabled={hasFollowUps} title={hasFollowUps ? "Remove linked follow-up bookings before removing this original session." : "Remove reflection"} aria-label={`Remove reflection for ${student?.name || "student"}`} onClick={() => setDeleteId(assignment.id)}><Trash2 size={15}/></button>
-            </td>
           </tr>;
         })}</tbody></table></div><div className="table-pagination"><span>Showing <strong>{(page - 1) * pageSize + 1}–{Math.min(page * pageSize, filteredAssignments.length)}</strong> of {filteredAssignments.length} reflections</span><div><button className="icon-button" aria-label="Previous page" disabled={page <= 1} onClick={() => changePage(page - 1)}><ChevronLeft size={16}/></button><span>{page} / {pageCount}</span><button className="icon-button" aria-label="Next page" disabled={page >= pageCount} onClick={() => changePage(page + 1)}><ChevronRight size={16}/></button></div></div></>}</section>}
         <footer className="page-footer"><span><BookOpen size={14}/> A little reflection. A positive way forward.</span><span>London Academy <i/> Bouskoura</span></footer>
@@ -555,7 +581,16 @@ export default function ReflectionWorkspace({ portal = "default" }: { portal?: "
     {isAdmin && modal === "import" && <Modal title="Import student directory" subtitle="Bring your school roster into one shared directory." onClose={closeModal} wide><div className="modal-body"><div className="import-instructions"><FileText size={21}/><div><strong>A simple CSV file is all you need</strong><p>Include the columns <b>Name</b>, <b>Grade</b> and <b>Class</b>. Existing students are matched by their name, grade and class.</p><button className="text-button" onClick={() => downloadCsv("student-directory-template.csv", [["Name", "Grade", "Class"]])}><ArrowDownToLine size={14}/>Download CSV template</button></div></div><label className="file-drop"><Upload size={24}/><strong>{fileName || "Choose a CSV file"}</strong><span>or paste your CSV below · .csv, .tsv or .txt</span><input type="file" accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain" aria-label="Choose student CSV file" onChange={async e => { const file = e.target.files?.[0]; if (!file) return; if (file.size > 5 * 1024 * 1024) { setFormError("Please choose a file smaller than 5 MB."); return; } try { const text = await file.text(); setCsvText(text); setFileName(file.name); setImportPreview([]); setFormError(""); } catch { setFormError("This file could not be read. Please try another CSV."); } }}/></label><div className="form-field"><label className="form-label" htmlFor="csv-data">CSV data</label><textarea id="csv-data" className="csv-textarea" rows={4} value={csvText} placeholder={'Name,Grade,Class\n'} onChange={e => { setCsvText(e.target.value); setImportPreview([]); }}/></div>{formError && <p className="form-error" role="alert">{formError}</p>}{importPreview.length > 0 && <div className="import-preview"><div><Check size={16}/><strong>{importPreview.length} students ready to import</strong></div><table><thead><tr><th>Name</th><th>Grade</th><th>Class</th></tr></thead><tbody>{importPreview.slice(0, 5).map((s, i) => <tr key={i}><td>{s.name}</td><td>{s.grade}</td><td>{s.className}</td></tr>)}</tbody></table>{importPreview.length > 5 && <p>…and {importPreview.length - 5} more students</p>}</div>}</div><div className="modal-footer"><span><ShieldCheck size={14}/>Review before importing</span><div><button className="button secondary" disabled={saving} onClick={closeModal}>Cancel</button>{importPreview.length ? <button className="button primary" disabled={saving} onClick={() => saveStudents(importPreview, importPreview.some(student => student.toddleId) ? "Toddle roster import" : "CSV import")}>{saving ? <LoaderCircle className="spin" size={16}/> : <Upload size={16}/>}Import {importPreview.length} students</button> : <button className="button primary" disabled={!csvText.trim()} onClick={previewImport}>Preview import <ArrowRight size={16}/></button>}</div></div></Modal>}
     {modal === "help" && <Modal title="A shared space for reflection" subtitle="A simple guide for your school team." onClose={closeModal}><div className="modal-body guidance"><div><span>01</span><div><h3>Find the right student</h3><p>Browse the directory by grade and class. Admins manage students and staff access; teachers assign reflections and take attendance. This workspace is for staff only.</p></div></div><div><span>02</span><div><h3>Book a lunch reflection</h3><p>Choose a school day, select a reason and confirm the behaviour steps. Reflections take place in the Music Room on the canteen floor during lunch. Each student can attend one reflection per day.</p></div></div><div><span>03</span><div><h3>Record who attended</h3><p>The covering teacher marks each expected student Present or Absent. The register records the staff member and time. Pending means attendance has not been recorded.</p></div></div><div><span>04</span><div><h3>Follow up a missed session</h3><p>Marking a student Absent books two lunches on separate available school days, Monday through Thursday.</p></div></div><div><span>05</span><div><h3>Understand each student’s history</h3><p>Open a student’s name to review their full reflection history. Admins and moderators can also compare Student insights and Teacher insights.</p></div></div><p className="staff-access-help"><ShieldCheck size={15}/>Staff sign in with an authorised school Google Workspace account. An administrator manages staff access.</p></div><div className="modal-footer"><span>Pause. Reflect. Grow.</span><button className="button primary" onClick={closeModal}>Got it <Check size={16}/></button></div></Modal>}
 
-    {deleteId && <Modal title="Remove this reflection?" subtitle="This session will be removed from the student’s register." onClose={() => { if (!saving) setDeleteId(null); }}><div className="modal-body"><p className="delete-note">The student will no longer be expected at this reflection session. You can assign it again later if needed.</p></div><div className="modal-footer"><div/><div><button className="button secondary" disabled={saving} onClick={() => setDeleteId(null)}>Keep reflection</button><button className="button danger" disabled={saving} onClick={removeAssignment}>{saving ? <LoaderCircle className="spin" size={16}/> : <Trash2 size={16}/>}Remove reflection</button></div></div></Modal>}
+    {deleteId && <Modal title="Remove this reflection?" subtitle={assignmentToRemove ? `${studentLabel(studentToRemove)} · ${formatDate(assignmentToRemove.date, { weekday: "short", day: "numeric", month: "long", year: "numeric" })} · ${slotLabels[assignmentToRemove.slot]}` : "This session will be removed from the student’s register."} onClose={closeRemoval}>
+      <div className="modal-body">
+        <p className="delete-note">{removalHasFollowUps ? "This reflection and its linked pending follow-ups will be removed from the register." : "The student will no longer be expected at this reflection session. You can assign it again later if needed."}</p>
+        {deleteError && <p className={removalStyles.error} role="alert">{deleteError}</p>}
+      </div>
+      <div className="modal-footer"><div/><div>
+        <button className="button secondary" disabled={saving} onClick={closeRemoval}>Keep reflection</button>
+        <button className="button danger" disabled={saving || updating.includes(deleteId)} onClick={removeAssignment}>{saving ? <LoaderCircle className="spin" size={16}/> : <Trash2 size={16}/>}Remove reflection</button>
+      </div></div>
+    </Modal>}
   </div>;
 }
 

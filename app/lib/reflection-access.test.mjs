@@ -323,7 +323,7 @@ test("concurrent absent marks book one pair and a missed follow-up keeps the ori
   } finally { h.close(); }
 });
 
-test("a surviving extra prevents duplicate bookings, rescheduling and deleting the source", async (t) => {
+test("a surviving extra prevents duplicate bookings and rescheduling but is removed with the source", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-22T12:00:00Z") });
   const h = await harness();
   try {
@@ -333,13 +333,126 @@ test("a surviving extra prevents duplicate bookings, rescheduling and deleting t
     const retry = await h.call("assignments/[id]", "PATCH", { status: "absent" }, source.id);
     assert.equal(retry.status, 200);
     assert.deepEqual(retry.data.followUps, [extra]);
-    assert.equal((await h.call("assignments/[id]", "DELETE", {}, source.id)).status, 409);
     assert.equal((await h.call("assignments/[id]/reschedule", "POST", { date: "2026-11-02", slot: "lunch" }, source.id)).status, 409);
     const assignments = (await h.call("data")).data.assignments;
     assert.equal(assignments.find(row => row.id === source.id).rescheduledToId, extra.id);
     assert.equal(assignments.find(row => row.id === extra.id).rescheduledFromId, source.id);
-    assert.equal((await h.call("assignments/[id]", "PATCH", { status: "present" }, source.id)).status, 200);
+    const removed = await h.call("assignments/[id]", "DELETE", {}, source.id);
+    assert.equal(removed.status, 200);
+    assert.deepEqual(removed.data, { ok: true, cancelledIds: [source.id, extra.id], cancelled: 2 });
+    assert.deepEqual((await h.call("data")).data.assignments, []);
     assert.ok(h.sqlite.prepare("SELECT cancelled_at FROM reflection_assignments WHERE id = ?").get(extra.id).cancelled_at);
+  } finally { h.close(); }
+});
+
+test("removing an original cancels pending descendants through recorded and cancelled history", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-22T12:00:00Z") });
+  const h = await harness();
+  try {
+    const { source, pupil, other } = await missedFixture(h, "pending");
+    const [first, extra] = (await h.call("assignments/[id]", "PATCH", { status: "absent" }, source.id)).data.followUps;
+    const [intermediate, pendingExtra] = (await h.call("assignments/[id]", "PATCH", { status: "absent" }, first.id)).data.followUps;
+    const grandchildren = (await h.call("assignments/[id]", "PATCH", { status: "absent" }, intermediate.id)).data.followUps;
+    await h.call("assignments/[id]", "PATCH", { status: "present" }, extra.id);
+    // Older data can contain a cancelled intermediary with active descendants.
+    h.sqlite.prepare("UPDATE reflection_assignments SET cancelled_at = '2026-10-22T12:30:00Z' WHERE id = ?").run(intermediate.id);
+    for (const studentId of [pupil.id, other.id]) {
+      assert.equal((await h.call("assignments", "POST", {
+        studentIds: [studentId], date: "2026-11-09", slots: ["lunch"], reasonCategory: "disruption", behaviourSteps,
+      })).status, 200);
+    }
+    const preservedIds = [first.id, extra.id, intermediate.id];
+    const before = preservedIds.map(id => h.sqlite.prepare("SELECT * FROM reflection_assignments WHERE id = ?").get(id));
+    const unrelated = h.sqlite.prepare("SELECT * FROM reflection_assignments WHERE date = '2026-11-09' ORDER BY id").all();
+    const result = await h.call("assignments/[id]", "DELETE", {}, source.id);
+    assert.equal(result.status, 200);
+    const removedIds = [source.id, pendingExtra.id, ...grandchildren.map(row => row.id)];
+    assert.equal(result.data.cancelled, removedIds.length);
+    assert.deepEqual(new Set(result.data.cancelledIds), new Set(removedIds));
+    assert.deepEqual(preservedIds.map(id => h.sqlite.prepare("SELECT * FROM reflection_assignments WHERE id = ?").get(id)), before);
+    assert.deepEqual(h.sqlite.prepare("SELECT * FROM reflection_assignments WHERE date = '2026-11-09' ORDER BY id").all(), unrelated);
+    const events = h.sqlite.prepare("SELECT target_id, actor_id, actor_name FROM activity_events WHERE action = 'reflection.cancelled'").all();
+    assert.deepEqual(new Set(events.map(row => row.target_id)), new Set(removedIds));
+    assert.ok(events.every(row => row.actor_id === h.teacher.memberId && row.actor_name === "Verified Teacher"));
+    assert.equal((await h.call("data")).data.assignments.filter(row => row.status !== "pending").length, 2);
+  } finally { h.close(); }
+});
+
+test("removing a follow-up cancels only its pending branch and preserves the original and sibling", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-22T12:00:00Z") });
+  const h = await harness();
+  try {
+    const { source } = await missedFixture(h, "pending");
+    const [first, sibling] = (await h.call("assignments/[id]", "PATCH", { status: "absent" }, source.id)).data.followUps;
+    const descendants = (await h.call("assignments/[id]", "PATCH", { status: "absent" }, first.id)).data.followUps;
+    const before = [source.id, sibling.id].map(id => h.sqlite.prepare("SELECT * FROM reflection_assignments WHERE id = ?").get(id));
+    const response = await h.call("assignments/[id]", "DELETE", {}, first.id);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.data.cancelledIds, [first.id, ...descendants.map(row => row.id)]);
+    assert.deepEqual([source.id, sibling.id].map(id => h.sqlite.prepare("SELECT * FROM reflection_assignments WHERE id = ?").get(id)), before);
+    assert.deepEqual(new Set((await h.call("data")).data.assignments.map(row => row.id)), new Set([source.id, sibling.id]));
+    const retry = await h.call("assignments/[id]", "DELETE", {}, first.id);
+    assert.deepEqual(retry, { status: 200, data: { ok: true, cancelledIds: [], cancelled: 0 } });
+    assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM activity_events WHERE action = 'reflection.cancelled'").get().n, 3);
+  } finally { h.close(); }
+});
+
+test("standalone reflections can be removed in every attendance state, including archived pupils", async () => {
+  for (const status of ["pending", "present", "absent"]) {
+    const h = await harness();
+    try {
+      const { source, pupil } = await missedFixture(h, status);
+      const before = h.sqlite.prepare("SELECT * FROM reflection_assignments WHERE id = ?").get(source.id);
+      h.sqlite.prepare("UPDATE students SET active = 0 WHERE id = ?").run(pupil.id);
+      h.state.identity = null;
+      assert.equal((await h.call("assignments/[id]", "DELETE", {}, source.id)).status, 401);
+      h.state.identity = h.teacher;
+      const result = await h.call("assignments/[id]", "DELETE", {}, source.id);
+      assert.deepEqual(result, { status: 200, data: { ok: true, cancelledIds: [source.id], cancelled: 1 } });
+      const saved = h.sqlite.prepare("SELECT * FROM reflection_assignments WHERE id = ?").get(source.id);
+      assert.ok(saved.cancelled_at);
+      assert.equal(saved.status, before.status);
+      assert.equal(saved.attendance_recorded_at, before.attendance_recorded_at);
+      assert.equal((await h.call("assignments/[id]", "DELETE", {}, "missing-session")).status, 404);
+    } finally { h.close(); }
+  }
+});
+
+test("a cancellation audit failure rolls back every session in the pending branch", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-22T12:00:00Z") });
+  const h = await harness();
+  const originalError = console.error;
+  try {
+    const { source } = await missedFixture(h, "pending");
+    const [first] = (await h.call("assignments/[id]", "PATCH", { status: "absent" }, source.id)).data.followUps;
+    const before = h.sqlite.prepare("SELECT * FROM reflection_assignments ORDER BY id").all();
+    const activityBefore = h.sqlite.prepare("SELECT count(*) AS n FROM activity_events").get().n;
+    h.sqlite.exec(`CREATE TRIGGER reject_cancel_audit BEFORE INSERT ON activity_events
+      WHEN NEW.action = 'reflection.cancelled' AND NEW.target_id = '${first.id}'
+      BEGIN SELECT RAISE(ABORT, 'test audit unavailable'); END`);
+    console.error = () => {};
+    assert.equal((await h.call("assignments/[id]", "DELETE", {}, source.id)).status, 500);
+    assert.deepEqual(h.sqlite.prepare("SELECT * FROM reflection_assignments ORDER BY id").all(), before);
+    assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM activity_events").get().n, activityBefore);
+  } finally { console.error = originalError; h.close(); }
+});
+
+test("concurrent removal and absence booking leave no pending descendants of a removed reflection", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-22T12:00:00Z") });
+  const h = await harness();
+  try {
+    const { source } = await missedFixture(h, "pending");
+    const responses = await Promise.all([
+      h.call("assignments/[id]", "PATCH", { status: "absent" }, source.id),
+      h.call("assignments/[id]", "DELETE", {}, source.id),
+      h.call("assignments/[id]", "DELETE", {}, source.id),
+    ]);
+    assert.ok([200, 404].includes(responses[0].status));
+    assert.deepEqual(responses.slice(1).map(row => row.status), [200, 200]);
+    assert.equal((await h.call("data")).data.assignments.length, 0);
+    const cancelled = h.sqlite.prepare("SELECT id FROM reflection_assignments WHERE cancelled_at IS NOT NULL").all();
+    assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM activity_events WHERE action = 'reflection.cancelled'").get().n, cancelled.length);
+    assert.equal(responses[1].data.cancelled + responses[2].data.cancelled, cancelled.length);
   } finally { h.close(); }
 });
 
@@ -598,8 +711,10 @@ test("rescheduling preserves the original absence and creates one verified pendi
     assert.equal(replacement.attendanceRecordedBy, null);
     assert.equal(replacement.attendanceRecordedAt, null);
     assert.equal((await h.call("assignments/[id]", "PATCH", { status: "present" }, source.id)).status, 409);
-    assert.equal((await h.call("assignments/[id]", "DELETE", undefined, source.id)).status, 409);
     assert.equal((await h.call("assignments/[id]/reschedule", "POST", { date: "2026-10-26", slot: "lunch" }, source.id)).status, 409);
+    const removed = await h.call("assignments/[id]", "DELETE", undefined, source.id);
+    assert.equal(removed.status, 200);
+    assert.deepEqual(removed.data.cancelledIds, [source.id, replacement.id]);
   } finally { h.close(); }
 });
 
