@@ -1,0 +1,37 @@
+.studentActions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.removeButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 36px;
+  border: 1px solid #e9cbd0;
+  border-radius: 5px;
+  padding: 5px 9px;
+  background: #fff;
+  color: #9b3848;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.removeButton:hover:not(:disabled) {
+  border-color: #c67e89;
+  background: #fdf0f2;
+}
+
+.error {
+  margin: 16px 0 0;
+  border: 1px solid #d79ba5;
+  border-radius: 6px;
+  padding: 12px;
+  background: #fff2f4;
+  color: #8d2638;
+  font-size: 14px;
+  line-height: 1.6;
+}
